@@ -1,13 +1,13 @@
 {
-  "originHash" : "004248d40b9e5d1a73fbd12c0db3fca32baf8470285de2f0c13bf9d3e729993f",
+  "originHash" : "6f315e011f21c8b246abd080fbe6e2768feac27606161ce9ddd17ab184bfb98e",
   "pins" : [
     {
       "identity" : "ffmpegbuild",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/superuser404notfound/FFmpegBuild",
+      "location" : "https://github.com/wddclass/FFmpegBuild",
       "state" : {
-        "revision" : "87a5655979b9d6fa9f4b8db69e0a7e8df9075639",
-        "version" : "2.4.0"
+        "revision" : "a0fabf3a91a9b31d17138985848d2485e77337f5",
+        "version" : "2.4.0-embyhub.1"
       }
     },
     {
