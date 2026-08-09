@@ -19,6 +19,7 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
     private let url: URL
     private let extraHeaders: [String: String]
     private let session: URLSession
+    private let sessionConfiguration: URLSessionConfiguration
     private let requestTimeout: TimeInterval
     private let baseChunkSize: Int
     private let maxChunkSize: Int
@@ -60,6 +61,7 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
             c.requestCachePolicy = .reloadIgnoringLocalCacheData
             return c
         }()
+        self.sessionConfiguration = (config.copy() as? URLSessionConfiguration) ?? config
         self.session = URLSession(configuration: config)
 
         guard let size = Self.probeSize(
@@ -151,7 +153,8 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
     func makeIndependentReader() -> IOReader? {
         HTTPDiscIOReader(url: url, extraHeaders: extraHeaders,
                          baseChunkSize: baseChunkSize, maxChunkSize: maxChunkSize,
-                         maxRetries: maxRetries, requestTimeout: requestTimeout)
+                         maxRetries: maxRetries, requestTimeout: requestTimeout,
+                         sessionConfiguration: sessionConfiguration)
     }
 
     // MARK: - HTTP
@@ -162,8 +165,15 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
         while true {
             cancelLock.lock(); let stop = cancelled; cancelLock.unlock()
             if stop { return nil }
-            if let r = Self.rangeGet(url: url, extraHeaders: extraHeaders, session: session,
-                                     timeout: requestTimeout, offset: offset, length: length),
+            if let r = Self.rangeGet(
+                authorizationURL: url,
+                requestURL: url,
+                extraHeaders: extraHeaders,
+                session: session,
+                timeout: requestTimeout,
+                offset: offset,
+                length: length
+            ),
                r.status == 206 || r.status == 200, !r.body.isEmpty {
                 return r.body
             }
@@ -177,8 +187,15 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
                                   timeout: TimeInterval, maxRetries: Int) -> Int64? {
         var attempt = 0
         while true {
-            let r = rangeGet(url: url, extraHeaders: extraHeaders, session: session,
-                             timeout: timeout, offset: 0, length: 1)
+            let r = rangeGet(
+                authorizationURL: url,
+                requestURL: url,
+                extraHeaders: extraHeaders,
+                session: session,
+                timeout: timeout,
+                offset: 0,
+                length: 1
+            )
             if let r = r, r.status == 206, let cr = r.contentRange,
                let total = parseContentRangeTotal(cr) {
                 return total
@@ -219,17 +236,35 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
     /// "URLSession retains completed completion-handler bodies until invalidation" reading of the
     /// AVIOReader leak (see `AVIOReader.persistentSession`): the owner was always the caller
     /// thread's pool, and delegate-based delivery fixed that path by keeping the body off it.
-    private static func rangeGet(url: URL, extraHeaders: [String: String], session: URLSession,
-                                 timeout: TimeInterval, offset: Int64, length: Int) -> RangeResponse? {
+    private static func rangeGet(
+        authorizationURL: URL,
+        requestURL: URL,
+        extraHeaders: [String: String],
+        session: URLSession,
+        timeout: TimeInterval,
+        offset: Int64,
+        length: Int
+    ) -> RangeResponse? {
         autoreleasepool {
-            var req = URLRequest(url: url, timeoutInterval: timeout)
-            req.httpMethod = "GET"
-            req.setValue(rangeHeader(offset: offset, length: length), forHTTPHeaderField: "Range")
-            for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            let req = rangeRequest(
+                authorizationURL: authorizationURL,
+                requestURL: requestURL,
+                extraHeaders: extraHeaders,
+                timeout: timeout,
+                offset: offset,
+                length: length
+            )
+            let originalRange = req.value(forHTTPHeaderField: "Range")
+            let redirectDelegate = HTTPDiscRedirectDelegate(
+                authorizationURL: authorizationURL,
+                originalRange: originalRange,
+                extraHeaders: extraHeaders
+            )
 
             let sem = DispatchSemaphore(value: 0)
             nonisolated(unsafe) var result: RangeResponse?
-            let task = session.dataTask(with: req) { data, response, _ in
+            let task = session.dataTask(with: req) { [redirectDelegate] data, response, _ in
+                _ = redirectDelegate
                 if let http = response as? HTTPURLResponse {
                     result = RangeResponse(
                         status: http.statusCode,
@@ -239,6 +274,7 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
                 }
                 sem.signal()
             }
+            task.delegate = redirectDelegate
             task.resume()
             if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
                 task.cancel()
@@ -249,6 +285,54 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
             Self.recordFetched(bytes: result?.body.count ?? 0)
             return result
         }
+    }
+
+    /// Constructs every probe/read/retry request through the same immutable authorization URL.
+    /// Keeping this separate from `rangeGet` also makes cached/direct-style destinations testable
+    /// without a live redirecting server.
+    private static func rangeRequest(
+        authorizationURL: URL,
+        requestURL: URL,
+        extraHeaders: [String: String],
+        timeout: TimeInterval,
+        offset: Int64,
+        length: Int
+    ) -> URLRequest {
+        var request = URLRequest(url: requestURL, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+        request.setValue(rangeHeader(offset: offset, length: length), forHTTPHeaderField: "Range")
+        return RedirectHeaderPolicy.requestByApplyingHeaders(
+            request,
+            originalURL: authorizationURL,
+            extraHeaders: extraHeaders
+        )
+    }
+
+    func authorizedRangeRequestForTesting(
+        targetURL: URL,
+        offset: Int64,
+        length: Int
+    ) -> URLRequest {
+        Self.rangeRequest(
+            authorizationURL: url,
+            requestURL: targetURL,
+            extraHeaders: extraHeaders,
+            timeout: requestTimeout,
+            offset: offset,
+            length: length
+        )
+    }
+
+    func redirectRequestForTesting(
+        _ proposedRequest: URLRequest,
+        originalRange: String?
+    ) -> URLRequest {
+        RedirectHeaderPolicy.redirectRequest(
+            proposedRequest,
+            originalURL: url,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders
+        )
     }
 
     // MARK: - Diagnostics
@@ -277,5 +361,35 @@ final class HTTPDiscIOReader: IOReader, @unchecked Sendable {
         fetchedLock.lock()
         fetchedBytesTotal = 0
         fetchedLock.unlock()
+    }
+}
+
+/// One immutable authorization anchor and Range per HTTP disc task. URLSession may call this
+/// repeatedly for a redirect chain; neither the previous redirect target nor a resolved response
+/// is allowed to become the new authority for caller headers.
+private final class HTTPDiscRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let authorizationURL: URL
+    private let originalRange: String?
+    private let extraHeaders: [String: String]
+
+    init(authorizationURL: URL, originalRange: String?, extraHeaders: [String: String]) {
+        self.authorizationURL = authorizationURL
+        self.originalRange = originalRange
+        self.extraHeaders = extraHeaders
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(RedirectHeaderPolicy.redirectRequest(
+            request,
+            originalURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders
+        ))
     }
 }

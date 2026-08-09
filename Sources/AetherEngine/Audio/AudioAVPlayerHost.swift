@@ -91,15 +91,11 @@ final class AudioAVPlayerHost {
     // MARK: - Load
 
     func load(url: URL, startPosition: Double?, httpHeaders: [String: String]) async throws {
+        let assetOptions = try NativeAVPlayerHost.assetCreationOptions(httpHeaders: httpHeaders)
         // Clean prior observers before swapping in a new item so a back-to-back load() doesn't leak or double-fire.
         teardownObservers()
 
-        let asset: AVURLAsset
-        if httpHeaders.isEmpty {
-            asset = AVURLAsset(url: url)
-        } else {
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders])
-        }
+        let asset = AVURLAsset(url: url, options: assetOptions)
         let item = AVPlayerItem(asset: asset)
         // externalMetadata is unavailable on macOS (package builds there for tests/aetherctl).
         #if !os(macOS)

@@ -117,7 +117,10 @@ extension AetherEngine {
         guard let masterURL = loadedURL, let yield = controller.makeYield() else { return nil }
         // Same headers the player's AVURLAsset sends (#119); header-enforcing IPTV origins 403
         // the tap's own playlist / segment fetches without them.
-        let fetcher = AudioTapHLSFetcher(httpHeaders: loadedOptions.httpHeaders)
+        let fetcher = AudioTapHLSFetcher(
+            authorizationURL: masterURL,
+            httpHeaders: loadedOptions.httpHeaders
+        )
         let decoder = AudioTapSegmentDecoder()
         let base = AudioTapBaseBox(masterURL)
         // renderedPositionMirror is fed by loadRemoteHLS's $currentTime sink (shift 0 here, so it

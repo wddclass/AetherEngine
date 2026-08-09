@@ -2316,6 +2316,9 @@ public final class AetherEngine: ObservableObject {
                 formatHint: "mpegts"
             )
         }
+        if options.nativeRemoteHLS {
+            _ = try NativeAVPlayerHost.assetCreationOptions(httpHeaders: options.httpHeaders)
+        }
         // Preserve the NativeAVPlayerHost across native->native reloads so AVKit's system Now-Playing
         // registration survives the seam (issue #15). Captured before stopInternal resets playbackBackend;
         // the SW dispatch branch releases it if this source routes software.
@@ -2561,6 +2564,7 @@ public final class AetherEngine: ObservableObject {
                 return probe
             }
             EngineLog.emit("[AetherEngine] AE#154: HLS playlist on the VOD loopback path; rerouting to the native remote-HLS bypass", category: .engine)
+            _ = try NativeAVPlayerHost.assetCreationOptions(httpHeaders: loadedOptions.httpHeaders)
             loadedOptions.nativeRemoteHLS = true
             do {
                 try await loadRemoteHLS(url: hlsURL, options: loadedOptions, startPosition: startPosition)
@@ -5005,6 +5009,8 @@ public enum AetherEngineError: Error, LocalizedError {
     /// AE#140: an HLS playlist URL (m3u8) was handed to `load(isLive:)` on the generic raw-byte path.
     /// Route m3u8 sources through `LoadOptions.nativeRemoteHLS` or `HLSLiveIngestReader` instead.
     case hlsPlaylistOnRawLivePath
+    /// AVURLAsset 不能逐请求裁剪跨 Host HLS 子资源 Header；带凭据或自定义 Header 时拒绝 native 路线。
+    case unsafeNativeHTTPHeaders
     /// #176 follow-up: HEVC P5 / AV1 P10.0 carry only an IPT-PQ-c2 signal (no compatible base layer);
     /// the software path would decode it as YCbCr (green/purple cast), so the load fails instead.
     /// AV1 P10.0 requires hardware AV1 decode; HEVC P5 requires a seekable source for the native path.
@@ -5016,6 +5022,8 @@ public enum AetherEngineError: Error, LocalizedError {
         case .noAudioStream: return "No audio stream in source"
         case .hlsPlaylistOnRawLivePath:
             return "HLS playlist supplied to the raw live path. Use LoadOptions.nativeRemoteHLS or HLSLiveIngestReader for m3u8 sources."
+        case .unsafeNativeHTTPHeaders:
+            return "Native AVURLAsset playback only accepts Accept, Accept-Encoding, Range, or User-Agent headers"
         case .dolbyVisionUnplayableOnSoftwarePath(let profile):
             return "Dolby Vision Profile \(profile) has no compatible base layer and cannot be color-correctly decoded on the software playback path"
         }

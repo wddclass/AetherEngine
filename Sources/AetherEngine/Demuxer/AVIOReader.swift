@@ -503,9 +503,33 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     }
 
     private func applyExtraHeaders(_ request: inout URLRequest) {
-        for (name, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: name)
+        request = RedirectHeaderPolicy.requestByApplyingHeaders(
+            request,
+            originalURL: url,
+            extraHeaders: extraHeaders
+        )
+    }
+
+    /// Header-policy test seam shared by every AVIO request family through
+    /// `applyExtraHeaders`. The production call sites construct their method/range/timeout first,
+    /// then pass through the same immutable source-URL authority decision.
+    func authorizedRequestForTesting(targetURL: URL, range: String? = nil) -> URLRequest {
+        var request = URLRequest(url: targetURL)
+        if let range {
+            request.setValue(range, forHTTPHeaderField: "Range")
         }
+        applyExtraHeaders(&request)
+        return request
+    }
+
+    /// Installs the same resolved destination recorded by successful probe/chunk/persistent
+    /// responses, allowing cached-direct request behavior to be verified without live networking.
+    func cacheResolvedURLForTesting(_ resolvedURL: URL) {
+        recordResolvedURL(resolvedURL)
+    }
+
+    func currentRequestForTesting(range: String? = nil) -> URLRequest {
+        authorizedRequestForTesting(targetURL: requestURL(), range: range)
     }
 
     func open() throws {
@@ -1657,6 +1681,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // (the same shape ProbeDelegate uses, and the same failure #255 paid for once already).
         let delegate = TailPrefetchDelegate(
             expectedLength: Self.tailPrefetchBytes,
+            authorizationURL: self.url,
+            originalRange: request.value(forHTTPHeaderField: "Range"),
             extraHeaders: extraHeaders
         )
         // #281 retest: one line per open, and the line the field needs. The advertised way to check
@@ -1872,6 +1898,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let delegate = PersistentReadDelegate(
             reader: self,
             generation: generation,
+            authorizationURL: url,
+            originalRange: request.value(forHTTPHeaderField: "Range"),
             extraHeaders: extraHeaders
         )
         let task = Self.persistentSession.dataTask(with: request)
@@ -2112,7 +2140,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         let semaphore = DispatchSemaphore(value: 0)
 
-        let delegate = StreamingDelegate { [weak self] data in
+        let delegate = StreamingDelegate(
+            authorizationURL: url,
+            originalRange: request.value(forHTTPHeaderField: "Range"),
+            extraHeaders: extraHeaders
+        ) { [weak self] data in
             guard let self, !self.isClosed else { return }
             self.streamLock.lock()
             self.streamBuffer.append(data)
@@ -2414,7 +2446,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         request.timeoutInterval = 20
         applyExtraHeaders(&request)
 
-        let delegate = ProbeDelegate(extraHeaders: extraHeaders)
+        let delegate = ProbeDelegate(
+            authorizationURL: url,
+            originalRange: request.value(forHTTPHeaderField: "Range"),
+            extraHeaders: extraHeaders
+        )
         let task = Self.probeSession.dataTask(with: request)
         task.delegate = delegate
 
@@ -2636,8 +2672,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     nonisolated(unsafe) static var peakBodyReserveForTesting = 0
 
     private func syncRequest(_ request: URLRequest, budget: TimeInterval = 35) throws -> (Data, URLResponse) {
-        let delegate = ChunkFetchDelegate(extraHeaders: extraHeaders,
-                                          bodyLimit: Self.expectedBodyBytes(for: request))
+        let delegate = ChunkFetchDelegate(
+            authorizationURL: url,
+            originalRange: request.value(forHTTPHeaderField: "Range"),
+            extraHeaders: extraHeaders,
+            bodyLimit: Self.expectedBodyBytes(for: request)
+        )
         let task = Self.chunkSession.dataTask(with: request)
         task.delegate = delegate
 
@@ -2753,14 +2793,15 @@ final class DetourBlockCache: @unchecked Sendable {
 /// plain GET and either streams the full body or 400s. Credential headers follow
 /// RedirectHeaderPolicy (#126): same-host destinations only, never cross-origin.
 private func redirectPreservingHeaders(
-    task: URLSessionTask,
     newRequest request: URLRequest,
+    authorizationURL: URL,
+    originalRange: String?,
     extraHeaders: [String: String]
 ) -> URLRequest {
     RedirectHeaderPolicy.redirectRequest(
         request,
-        originalURL: task.originalRequest?.url,
-        originalRange: task.originalRequest?.value(forHTTPHeaderField: "Range"),
+        originalURL: authorizationURL,
+        originalRange: originalRange,
         extraHeaders: extraHeaders)
 }
 
@@ -2772,11 +2813,21 @@ private func redirectPreservingHeaders(
 private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     weak var reader: AVIOReader?
     let generation: Int
+    let authorizationURL: URL
+    let originalRange: String?
     let extraHeaders: [String: String]
 
-    init(reader: AVIOReader, generation: Int, extraHeaders: [String: String]) {
+    init(
+        reader: AVIOReader,
+        generation: Int,
+        authorizationURL: URL,
+        originalRange: String?,
+        extraHeaders: [String: String]
+    ) {
         self.reader = reader
         self.generation = generation
+        self.authorizationURL = authorizationURL
+        self.originalRange = originalRange
         self.extraHeaders = extraHeaders
     }
 
@@ -2788,7 +2839,10 @@ private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @u
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(redirectPreservingHeaders(
-            task: task, newRequest: request, extraHeaders: extraHeaders))
+            newRequest: request,
+            authorizationURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders))
     }
 
     func urlSession(
@@ -2833,6 +2887,8 @@ private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @u
 /// dispatch_data is released per delivery. @unchecked Sendable: ownership
 /// via semaphore ensures no concurrent access to mutable fields.
 private final class ChunkFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let authorizationURL: URL
+    let originalRange: String?
     let extraHeaders: [String: String]
     /// Most this fetch will ever buffer, nil when the request is open-ended (#255). Derived from
     /// the request, never from the response: a declared length is the origin's claim about the
@@ -2847,7 +2903,14 @@ private final class ChunkFetchDelegate: NSObject, URLSessionDataDelegate, @unche
     var onCompletion: (() -> Void)?
     var onResolved: ((URL) -> Void)?
 
-    init(extraHeaders: [String: String], bodyLimit: Int?) {
+    init(
+        authorizationURL: URL,
+        originalRange: String?,
+        extraHeaders: [String: String],
+        bodyLimit: Int?
+    ) {
+        self.authorizationURL = authorizationURL
+        self.originalRange = originalRange
         self.extraHeaders = extraHeaders
         self.bodyLimit = bodyLimit
     }
@@ -2860,7 +2923,10 @@ private final class ChunkFetchDelegate: NSObject, URLSessionDataDelegate, @unche
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(redirectPreservingHeaders(
-            task: task, newRequest: request, extraHeaders: extraHeaders))
+            newRequest: request,
+            authorizationURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders))
     }
 
     func urlSession(
@@ -2934,12 +3000,38 @@ private final class ChunkFetchDelegate: NSObject, URLSessionDataDelegate, @unche
 // MARK: - Streaming Delegate
 
 private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
+    let authorizationURL: URL
+    let originalRange: String?
+    let extraHeaders: [String: String]
     let onData: @Sendable (Data) -> Void
     let onComplete: @Sendable () -> Void
 
-    init(onData: @escaping @Sendable (Data) -> Void, onComplete: @escaping @Sendable () -> Void) {
+    init(
+        authorizationURL: URL,
+        originalRange: String?,
+        extraHeaders: [String: String],
+        onData: @escaping @Sendable (Data) -> Void,
+        onComplete: @escaping @Sendable () -> Void
+    ) {
+        self.authorizationURL = authorizationURL
+        self.originalRange = originalRange
+        self.extraHeaders = extraHeaders
         self.onData = onData
         self.onComplete = onComplete
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(redirectPreservingHeaders(
+            newRequest: request,
+            authorizationURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -2962,12 +3054,16 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
 /// captures total from Content-Range, cancels before the body streams.
 /// @unchecked Sendable: single-use per probe, semaphore ownership prevents concurrency.
 private final class ProbeDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let authorizationURL: URL
+    let originalRange: String?
     let extraHeaders: [String: String]
     var totalSize: Int64?
     var onCompletion: (() -> Void)?
     var onResolved: ((URL) -> Void)?
 
-    init(extraHeaders: [String: String]) {
+    init(authorizationURL: URL, originalRange: String?, extraHeaders: [String: String]) {
+        self.authorizationURL = authorizationURL
+        self.originalRange = originalRange
         self.extraHeaders = extraHeaders
     }
 
@@ -2979,7 +3075,10 @@ private final class ProbeDelegate: NSObject, URLSessionDataDelegate, @unchecked 
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(redirectPreservingHeaders(
-            task: task, newRequest: request, extraHeaders: extraHeaders))
+            newRequest: request,
+            authorizationURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders))
     }
 
     func urlSession(
@@ -3094,6 +3193,8 @@ private final class TailPrefetchDelegate: NSObject, URLSessionDataDelegate, @unc
     }
 
     private let expectedLength: Int
+    private let authorizationURL: URL
+    private let originalRange: String?
     private let extraHeaders: [String: String]
     private var buffer = Data()
     private var spanStart: Int64?
@@ -3103,8 +3204,15 @@ private final class TailPrefetchDelegate: NSObject, URLSessionDataDelegate, @unc
     /// silent failure would be a caller waiting out its whole budget for bytes that are never coming.
     var onOutcome: ((Outcome) -> Void)?
 
-    init(expectedLength: Int, extraHeaders: [String: String]) {
+    init(
+        expectedLength: Int,
+        authorizationURL: URL,
+        originalRange: String?,
+        extraHeaders: [String: String]
+    ) {
         self.expectedLength = expectedLength
+        self.authorizationURL = authorizationURL
+        self.originalRange = originalRange
         self.extraHeaders = extraHeaders
     }
 
@@ -3118,7 +3226,10 @@ private final class TailPrefetchDelegate: NSObject, URLSessionDataDelegate, @unc
         // Same policy as every other delegate here: credential headers do not follow a redirect
         // to another host (the #126 cross-origin token replay).
         completionHandler(redirectPreservingHeaders(
-            task: task, newRequest: request, extraHeaders: extraHeaders))
+            newRequest: request,
+            authorizationURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: extraHeaders))
     }
 
     func urlSession(

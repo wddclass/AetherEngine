@@ -26,6 +26,7 @@ final class HLSVODIngestReader: TimeSeekableIOReader, @unchecked Sendable {
     private static let maximumInFlightBytes = 24 * 1024 * 1024
 
     private let playlistURL: URL
+    private let authorizationURL: URL
     private let httpHeaders: [String: String]
     private let session: URLSession
     private let ownsSession: Bool
@@ -50,10 +51,12 @@ final class HLSVODIngestReader: TimeSeekableIOReader, @unchecked Sendable {
 
     init(
         playlistURL: URL,
+        authorizationURL: URL? = nil,
         httpHeaders: [String: String],
         session: URLSession? = nil
     ) {
         self.playlistURL = playlistURL
+        self.authorizationURL = authorizationURL ?? playlistURL
         self.httpHeaders = httpHeaders
         if let session {
             self.session = session
@@ -79,6 +82,7 @@ final class HLSVODIngestReader: TimeSeekableIOReader, @unchecked Sendable {
     ) async throws -> HLSVODIngestReader? {
         let reader = HLSVODIngestReader(
             playlistURL: playlistURL,
+            authorizationURL: playlistURL,
             httpHeaders: httpHeaders,
             session: session
         )
@@ -497,16 +501,26 @@ final class HLSVODIngestReader: TimeSeekableIOReader, @unchecked Sendable {
         )
     }
 
-    private func makeRequest(_ url: URL) -> URLRequest {
-        var request = URLRequest(url: url)
-        for (field, value) in httpHeaders {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
-        return request
+    func makeRequest(_ url: URL) -> URLRequest {
+        HLSRequestHeaderPolicy.makeRequest(
+            url: url,
+            authorizationURL: authorizationURL,
+            httpHeaders: httpHeaders
+        )
+    }
+
+    private func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await session.data(
+            for: request,
+            delegate: HLSRequestHeaderPolicy.redirectDelegate(
+                authorizationURL: authorizationURL,
+                httpHeaders: httpHeaders
+            )
+        )
     }
 
     private func fetchPlaylist(_ url: URL) async throws -> (HLSPlaylist, URL) {
-        let (data, response) = try await session.data(for: makeRequest(url))
+        let (data, response) = try await data(for: makeRequest(url))
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status) else {
             throw HLSIngestError.playlistUnreachable(status: status)
@@ -519,7 +533,7 @@ final class HLSVODIngestReader: TimeSeekableIOReader, @unchecked Sendable {
     }
 
     private func fetch(_ url: URL) async throws -> Data {
-        let (data, response) = try await session.data(for: makeRequest(url))
+        let (data, response) = try await data(for: makeRequest(url))
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status), !data.isEmpty else {
             throw HLSIngestError.playlistUnreachable(status: status)
@@ -532,6 +546,7 @@ final class HLSVODIngestReader: TimeSeekableIOReader, @unchecked Sendable {
     private func probeCarriage(_ url: URL) async throws -> MPEGTransportStreamCodecProbe.Verdict {
         try await HLSCarriageProbe.classifySegmentHead(
             url: url,
+            authorizationURL: authorizationURL,
             httpHeaders: httpHeaders,
             session: session
         )

@@ -236,12 +236,21 @@ final class NativeAVPlayerHost {
 
     // MARK: - Lifecycle
 
-    /// AVURLAsset creation options for extra HTTP headers; nil when there are none, keeping the
-    /// loopback path's default asset untouched. AVFoundation applies AVURLAssetHTTPHeaderFieldsKey
-    /// to playlist and segment requests, which is what header-enforcing remote-HLS origins
-    /// (IPTV / Stremio per-stream Referer / User-Agent / Authorization) need (#119).
-    nonisolated static func assetCreationOptions(httpHeaders: [String: String]) -> [String: Any]? {
-        httpHeaders.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders]
+    /// AVURLAsset 无法逐请求过滤跨 Host 子资源；因此只允许四项安全传输 Header。
+    /// 任何凭据或自定义 Header 都必须在创建 asset 前确定性失败。
+    nonisolated static func assetCreationOptions(
+        httpHeaders: [String: String]
+    ) throws -> [String: Any]? {
+        let safeNames: Set<String> = [
+            "accept",
+            "accept-encoding",
+            "range",
+            "user-agent",
+        ]
+        guard httpHeaders.keys.allSatisfy({ safeNames.contains($0.lowercased()) }) else {
+            throw AetherEngineError.unsafeNativeHTTPHeaders
+        }
+        return httpHeaders.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders]
     }
 
     /// Load the loopback HLS-fMP4 URL into AVPlayer. DisplayCriteriaController.apply must run first so the HDR pipeline is configured before the first segment fetch.
@@ -252,6 +261,14 @@ final class NativeAVPlayerHost {
     /// keeps transport intent, clocks and the old item alive until replaceCurrentItem hands
     /// AVPlayer the fresh one.
     func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false, forwardBufferDuration: Double = 4.0, surfaceEndFailures: Bool = false, inPlaceSwap: Bool = false, httpHeaders: [String: String] = [:], armVideoCarriageWatchdog: Bool = false, isLive: Bool = false) {
+        let assetOptions: [String: Any]?
+        do {
+            assetOptions = try Self.assetCreationOptions(httpHeaders: httpHeaders)
+        } catch {
+            failureMessage = error.localizedDescription
+            isReady = false
+            return
+        }
         unloadCurrentItem(inPlaceSwap: inPlaceSwap)
 
         self.surfaceEndFailures = surfaceEndFailures
@@ -276,7 +293,7 @@ final class NativeAVPlayerHost {
             )
         }
 
-        let asset = AVURLAsset(url: url, options: Self.assetCreationOptions(httpHeaders: httpHeaders))
+        let asset = AVURLAsset(url: url, options: assetOptions)
         let item = AVPlayerItem(asset: asset)
         // 4s default matches loopback HLS segment cadence; raising it for live makes AVPlayer race to the edge and stall at the transcode warm-up gap.
         // Remote-HLS passes 0 (system adaptive): 4s forced a 3-4s black screen on bandwidth-limited Jellyfin live transcodes.
@@ -1285,7 +1302,10 @@ final class NativeAVPlayerHost {
                 )
                 guard await self.awaitReadyForDeferredProbe(sid: sid) else { return }
                 let verdict = await HLSCarriageProbe.classifyDeferredSegmentHead(
-                    url: segmentURL, httpHeaders: httpHeaders)
+                    url: segmentURL,
+                    authorizationURL: url,
+                    httpHeaders: httpHeaders
+                )
                 guard !Task.isCancelled, self.sessionID == sid else { return }
                 self.publishCarriageProbeVerdict(verdict, sid: sid, from: "segment PMT")
             }

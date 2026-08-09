@@ -20,13 +20,19 @@ final class AudioTapHLSFetcher: @unchecked Sendable {
     }
 
     private let session: URLSession
+    /// 首次授权 URL 是所有 playlist、rendition、segment、AES key 与 redirect 的不可变锚点。
+    private let authorizationURL: URL?
     /// Same per-stream headers the player's AVURLAsset sends (#119); header-enforcing origins
     /// 403 the tap's playlist / segment / key fetches without them.
     private let httpHeaders: [String: String]
     private let keyCacheLock = NSLock()
     private var keyCache: [String: Data] = [:]
 
-    init(session: URLSession? = nil, httpHeaders: [String: String] = [:]) {
+    init(
+        session: URLSession? = nil,
+        authorizationURL: URL? = nil,
+        httpHeaders: [String: String] = [:]
+    ) {
         if let session {
             self.session = session
         } else {
@@ -35,15 +41,23 @@ final class AudioTapHLSFetcher: @unchecked Sendable {
             cfg.timeoutIntervalForResource = 30
             self.session = URLSession(configuration: cfg)
         }
+        self.authorizationURL = authorizationURL
         self.httpHeaders = httpHeaders
     }
 
     private func get(_ url: URL) async throws -> (Data, URLResponse) {
-        var request = URLRequest(url: url)
-        for (field, value) in httpHeaders {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
-        return try await session.data(for: request)
+        let request = HLSRequestHeaderPolicy.makeRequest(
+            url: url,
+            authorizationURL: authorizationURL,
+            httpHeaders: httpHeaders
+        )
+        return try await session.data(
+            for: request,
+            delegate: HLSRequestHeaderPolicy.redirectDelegate(
+                authorizationURL: authorizationURL,
+                httpHeaders: httpHeaders
+            )
+        )
     }
 
     func fetchPlaylist(_ url: URL) async throws -> (HLSPlaylist, URL) {

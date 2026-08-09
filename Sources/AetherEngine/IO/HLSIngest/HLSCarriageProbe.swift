@@ -1,5 +1,64 @@
 import Foundation
 
+/// HLS 子请求的统一授权边界。所有请求都以首次授权 URL 为不可变锚点，
+/// redirect 也只经 `RedirectHeaderPolicy` 清洗后继续。
+enum HLSRequestHeaderPolicy {
+    static func makeRequest(
+        url: URL,
+        authorizationURL: URL?,
+        httpHeaders: [String: String]
+    ) -> URLRequest {
+        RedirectHeaderPolicy.requestByApplyingHeaders(
+            URLRequest(url: url),
+            originalURL: authorizationURL,
+            extraHeaders: httpHeaders
+        )
+    }
+
+    static func redirectDelegate(
+        authorizationURL: URL?,
+        httpHeaders: [String: String]
+    ) -> HLSRequestRedirectDelegate {
+        HLSRequestRedirectDelegate(
+            authorizationURL: authorizationURL,
+            httpHeaders: httpHeaders
+        )
+    }
+}
+
+final class HLSRequestRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let authorizationURL: URL?
+    private let httpHeaders: [String: String]
+
+    init(authorizationURL: URL?, httpHeaders: [String: String]) {
+        self.authorizationURL = authorizationURL
+        self.httpHeaders = httpHeaders
+    }
+
+    func requestForRedirect(
+        _ request: URLRequest,
+        originalRange: String?
+    ) -> URLRequest {
+        RedirectHeaderPolicy.redirectRequest(
+            request,
+            originalURL: authorizationURL,
+            originalRange: originalRange,
+            extraHeaders: httpHeaders
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range")
+        completionHandler(requestForRedirect(request, originalRange: originalRange))
+    }
+}
+
 /// AE#293: reads a live HLS source's video carriage from its playlist and the first segment's PMT, so the
 /// #168 verdict is available while the native mount is still inside its watchdog grace instead of 4 s
 /// after it. Same evidence chain #268 uses for finite VOD, minus the VOD-only requirements (no
@@ -72,12 +131,16 @@ enum HLSCarriageProbe {
     /// that refuses this read leaves the source on the route it is already taking.
     static func classifyDeferredSegmentHead(
         url: URL,
+        authorizationURL: URL? = nil,
         httpHeaders: [String: String],
         session: URLSession? = nil
     ) async -> MPEGTransportStreamCodecProbe.Verdict {
         do {
             return try await classifySegmentHead(
-                url: url, httpHeaders: httpHeaders, session: session ?? sharedSession
+                url: url,
+                authorizationURL: authorizationURL ?? url,
+                httpHeaders: httpHeaders,
+                session: session ?? sharedSession
             )
         } catch {
             EngineLog.emit("[HLSCarriageProbe] carriage probe inconclusive: \(error)", category: .engine)
@@ -103,7 +166,10 @@ enum HLSCarriageProbe {
             return verdict
         case .needsSegmentHead(let segmentURL):
             return await classifyDeferredSegmentHead(
-                url: segmentURL, httpHeaders: httpHeaders, session: session
+                url: segmentURL,
+                authorizationURL: playlistURL,
+                httpHeaders: httpHeaders,
+                session: session
             )
         }
     }
@@ -114,12 +180,24 @@ enum HLSCarriageProbe {
     /// cancelling the task instead of buffering the segment.
     static func classifySegmentHead(
         url: URL,
+        authorizationURL: URL? = nil,
         httpHeaders: [String: String],
         session: URLSession
     ) async throws -> MPEGTransportStreamCodecProbe.Verdict {
-        var request = makeRequest(url, httpHeaders: httpHeaders)
+        let anchor = authorizationURL ?? url
+        var request = HLSRequestHeaderPolicy.makeRequest(
+            url: url,
+            authorizationURL: anchor,
+            httpHeaders: httpHeaders
+        )
         request.setValue("bytes=0-\(maximumSegmentHeadBytes - 1)", forHTTPHeaderField: "Range")
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.bytes(
+            for: request,
+            delegate: HLSRequestHeaderPolicy.redirectDelegate(
+                authorizationURL: anchor,
+                httpHeaders: httpHeaders
+            )
+        )
         defer { bytes.task.cancel() }
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard status == 200 || status == 206 else {
@@ -151,7 +229,12 @@ enum HLSCarriageProbe {
         advertisesFragmentedMP4OnlyVideo: Bool,
         session: URLSession
     ) async throws -> PlaylistEvidence {
-        let (root, rootURL) = try await fetchPlaylist(playlistURL, httpHeaders: httpHeaders, session: session)
+        let (root, rootURL) = try await fetchPlaylist(
+            playlistURL,
+            authorizationURL: playlistURL,
+            httpHeaders: httpHeaders,
+            session: session
+        )
         let media: HLSMediaPlaylist
         let mediaURL: URL
         switch root {
@@ -164,7 +247,10 @@ enum HLSCarriageProbe {
                 return .settled(.inconclusive)
             }
             let (selected, selectedURL) = try await fetchPlaylist(
-                variantURL, httpHeaders: httpHeaders, session: session
+                variantURL,
+                authorizationURL: playlistURL,
+                httpHeaders: httpHeaders,
+                session: session
             )
             guard case .media(let value) = selected else { return .settled(.inconclusive) }
             media = value
@@ -191,10 +277,22 @@ enum HLSCarriageProbe {
 
     private static func fetchPlaylist(
         _ url: URL,
+        authorizationURL: URL,
         httpHeaders: [String: String],
         session: URLSession
     ) async throws -> (HLSPlaylist, URL) {
-        let (data, response) = try await session.data(for: makeRequest(url, httpHeaders: httpHeaders))
+        let request = HLSRequestHeaderPolicy.makeRequest(
+            url: url,
+            authorizationURL: authorizationURL,
+            httpHeaders: httpHeaders
+        )
+        let (data, response) = try await session.data(
+            for: request,
+            delegate: HLSRequestHeaderPolicy.redirectDelegate(
+                authorizationURL: authorizationURL,
+                httpHeaders: httpHeaders
+            )
+        )
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status) else {
             throw HLSIngestError.playlistUnreachable(status: status)
@@ -205,11 +303,4 @@ enum HLSCarriageProbe {
         return (try HLSPlaylistParser.parse(text), response.url ?? url)
     }
 
-    private static func makeRequest(_ url: URL, httpHeaders: [String: String]) -> URLRequest {
-        var request = URLRequest(url: url)
-        for (field, value) in httpHeaders {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
-        return request
-    }
 }
