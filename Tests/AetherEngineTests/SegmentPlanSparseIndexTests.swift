@@ -9,6 +9,7 @@
 // is the guard that routes such an index to the uniform-stride fallback instead.
 import Foundation
 import Testing
+import Libavcodec
 import Libavutil
 @testable import AetherEngine
 
@@ -192,5 +193,41 @@ struct SegmentPlanSparseIndexTests {
         let unanchored = HLSVideoEngine.buildUniformSegmentPlan(
             videoTimeBase: ts90k, sourceDurationSeconds: 6599)
         #expect(unanchored.first?.startPts == 0)
+    }
+
+    @Test("TrueHD uses a two-second VOD target while other audio keeps four seconds")
+    func trueHDVODTargetIsScoped() {
+        #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: AV_CODEC_ID_TRUEHD) == 2.0)
+        #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: AV_CODEC_ID_EAC3) == 4.0)
+        #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: AV_CODEC_ID_AAC) == 4.0)
+        #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: nil) == 4.0)
+    }
+
+    @Test("The TrueHD uniform plan uses two-second segments without changing the source anchor")
+    func trueHDUniformPlanShape() {
+        let firstKf: Int64 = 1_044_806
+        let plan = HLSVideoEngine.buildUniformSegmentPlan(
+            videoTimeBase: ts90k,
+            sourceDurationSeconds: 9,
+            startPts0: firstKf,
+            segmentTargetDuration: HLSVideoEngine.trueHDVODSegmentDuration
+        )
+        #expect(plan.count == 5)
+        #expect(plan.first?.startPts == firstKf)
+        #expect(plan[1].startPts == firstKf + 180_000)
+        #expect(plan.dropLast().allSatisfy { abs($0.durationSeconds - 2.0) < 0.001 })
+    }
+
+    @Test("The TrueHD keyframe plan cuts at the first IRAP at or after each two-second threshold")
+    func trueHDKeyframePlanShape() {
+        let keyframes: [Int64] = [0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000]
+        let plan = HLSVideoEngine.buildKeyframeSegmentPlan(
+            keyframes: keyframes,
+            videoTimeBase: mkvMs,
+            sourceDurationSeconds: 6,
+            segmentTargetDuration: HLSVideoEngine.trueHDVODSegmentDuration
+        )
+        #expect(plan.map(\.startSeconds) == [0, 2, 4, 6])
+        #expect(plan.first?.durationSeconds == 2)
     }
 }

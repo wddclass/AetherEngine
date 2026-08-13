@@ -46,22 +46,26 @@ extension HLSVideoEngine {
         keyframes: [Int64],
         videoTimeBase: AVRational,
         sourceDurationSeconds: Double,
-        maxTrustedGapSeconds: Double = Swift.max(HLSVideoEngine.targetSegmentDuration * 4, 30),
-        minCoverageSeconds: Double = HLSVideoEngine.targetSegmentDuration
+        segmentTargetDuration: Double = HLSVideoEngine.targetSegmentDuration,
+        maxTrustedGapSeconds: Double? = nil,
+        minCoverageSeconds: Double? = nil
     ) -> Bool {
         guard keyframes.count >= 2,
               sourceDurationSeconds > 0,
-              videoTimeBase.num > 0, videoTimeBase.den > 0 else { return false }
+              videoTimeBase.num > 0, videoTimeBase.den > 0,
+              segmentTargetDuration > 0 else { return false }
         let tb = Double(videoTimeBase.num) / Double(videoTimeBase.den)
         let sorted = keyframes.sorted()
         let coverageSeconds = Double(sorted[sorted.count - 1] - sorted[0]) * tb
-        guard coverageSeconds >= minCoverageSeconds else { return false }
+        guard coverageSeconds >= (minCoverageSeconds ?? segmentTargetDuration) else { return false }
+        let trustedGap = maxTrustedGapSeconds
+            ?? Swift.max(segmentTargetDuration * 4, 30)
         var largestGapSeconds = 0.0
         for i in 1..<sorted.count {
             let gapSeconds = Double(sorted[i] - sorted[i - 1]) * tb
             if gapSeconds > largestGapSeconds { largestGapSeconds = gapSeconds }
         }
-        return largestGapSeconds <= maxTrustedGapSeconds
+        return largestGapSeconds <= trustedGap
     }
 
     /// Uniform-duration fallback plan when the keyframe index is too sparse. Source-axis boundaries are
@@ -75,10 +79,11 @@ extension HLSVideoEngine {
     static func buildUniformSegmentPlan(
         videoTimeBase: AVRational,
         sourceDurationSeconds: Double,
-        startPts0: Int64 = 0
+        startPts0: Int64 = 0,
+        segmentTargetDuration: Double = HLSVideoEngine.targetSegmentDuration
     ) -> [Segment] {
-        guard sourceDurationSeconds > 0 else { return [] }
-        let stride = Self.targetSegmentDuration
+        guard sourceDurationSeconds > 0, segmentTargetDuration > 0 else { return [] }
+        let stride = segmentTargetDuration
         let count = max(1, Int(ceil(sourceDurationSeconds / stride)))
         let tb = Double(videoTimeBase.num) / Double(videoTimeBase.den)
         guard tb > 0 else { return [] }
@@ -177,12 +182,13 @@ extension HLSVideoEngine {
     static func buildKeyframeSegmentPlan(
         keyframes: [Int64],
         videoTimeBase: AVRational,
-        sourceDurationSeconds: Double
+        sourceDurationSeconds: Double,
+        segmentTargetDuration: Double = HLSVideoEngine.targetSegmentDuration
     ) -> [Segment] {
-        guard keyframes.count >= 2 else { return [] }
+        guard keyframes.count >= 2, segmentTargetDuration > 0 else { return [] }
         let tb = Double(videoTimeBase.num) / Double(videoTimeBase.den)
         guard tb > 0 else { return [] }
-        let target = Self.targetSegmentDuration
+        let target = segmentTargetDuration
 
         let sorted = keyframes.sorted()
         let startPts0 = sorted[0]
@@ -253,8 +259,13 @@ extension HLSVideoEngine {
     /// final segment while removing the unrecoverable boundary.
     ///
     /// Pure for offline testing.
-    static func collapseShortSegments(_ plan: [Segment], minDurationSeconds: Double) -> [Segment] {
-        guard plan.count > 1, minDurationSeconds > 0 else { return plan }
+    static func collapseShortSegments(
+        _ plan: [Segment],
+        minDurationSeconds: Double,
+        segmentTargetDuration: Double = HLSVideoEngine.targetSegmentDuration
+    ) -> [Segment] {
+        guard plan.count > 1, minDurationSeconds > 0,
+              segmentTargetDuration > 0 else { return plan }
         var out: [Segment] = []
         out.reserveCapacity(plan.count)
         for seg in plan {
@@ -281,7 +292,7 @@ extension HLSVideoEngine {
             out.removeFirst()
         }
         if out.count > 1, let tail = out.last,
-           tail.durationSeconds < Self.targetSegmentDuration {
+           tail.durationSeconds < segmentTargetDuration {
             let previous = out[out.count - 2]
             out[out.count - 2] = Segment(
                 startPts: previous.startPts,

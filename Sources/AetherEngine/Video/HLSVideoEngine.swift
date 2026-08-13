@@ -551,6 +551,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// latency on a 24 fps 1440p LAN source and stays within the spec's 2-6 s range.
     static let targetSegmentDuration: Double = 4.0
 
+    /// TrueHD must be decoded and re-encoded before the first fMP4 fragment can be served. Device
+    /// startup timing showed the ordinary 4 s VOD fragment consuming about two seconds after the
+    /// bridge was already initialized. A 2 s target halves that bounded startup unit while staying
+    /// keyframe-aligned and above the one-second degenerate-segment fold threshold. Other audio
+    /// routes keep the proven 4 s shape.
+    static let trueHDVODSegmentDuration: Double = 2.0
+
+    static func vodSegmentTargetDuration(audioCodecID: AVCodecID?) -> Double {
+        audioCodecID == AV_CODEC_ID_TRUEHD
+            ? trueHDVODSegmentDuration
+            : targetSegmentDuration
+    }
+
     /// Live cut target under `LiveJoinProfile.fastZap` (AE#195): cut at every keyframe past 0.5 s, so
     /// segments quantize to the source GOP and the served TARGETDURATION (whose 3 x holdback gates the
     /// first live manifest, AE#189) is driven by `ceil(max EXTINF)` instead of the
@@ -846,6 +859,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
         let formatStart = dem.formatStartTime
         sourceStartSeconds = formatStart == Int64.min ? 0 : max(0, Double(formatStart) / Double(AV_TIME_BASE))
         let durationSeconds = dem.duration
+        let selectedAudioStreamIndex: Int32 = {
+            if let override = audioSourceStreamIndexOverride,
+               Self.isAudioStream(demuxer: dem, index: override) {
+                return override
+            }
+            return dem.audioStreamIndex
+        }()
+        let selectedAudioCodecID = selectedAudioStreamIndex >= 0
+            ? dem.stream(at: selectedAudioStreamIndex)?.pointee.codecpar.pointee.codec_id
+            : nil
+        let vodSegmentTargetDuration = Self.vodSegmentTargetDuration(
+            audioCodecID: selectedAudioCodecID
+        )
         var plan: [Segment]
         if isLiveSession {
             sourceBitrate = dem.bitRate
@@ -889,7 +915,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             let indexTrustworthy = Self.keyframeIndexIsTrustworthy(
                 keyframes: keyframes,
                 videoTimeBase: videoTimeBase,
-                sourceDurationSeconds: durationSeconds
+                sourceDurationSeconds: durationSeconds,
+                segmentTargetDuration: vodSegmentTargetDuration
             )
             // AE#268: a segmented source declares its own random-access points. Prefer them over both
             // builders below: the index is sparse on MPEG-TS, and the uniform grid advertises
@@ -921,7 +948,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 plan = Self.buildKeyframeSegmentPlan(
                     keyframes: keyframes,
                     videoTimeBase: videoTimeBase,
-                    sourceDurationSeconds: durationSeconds
+                    sourceDurationSeconds: durationSeconds,
+                    segmentTargetDuration: vodSegmentTargetDuration
                 )
                 let firstKeyframePts = keyframes.sorted().first ?? 0
                 self.firstKeyframePts = firstKeyframePts
@@ -946,7 +974,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 plan = Self.buildUniformSegmentPlan(
                     videoTimeBase: videoTimeBase,
                     sourceDurationSeconds: durationSeconds,
-                    startPts0: anchorPts
+                    startPts0: anchorPts,
+                    segmentTargetDuration: vodSegmentTargetDuration
                 )
                 self.firstKeyframePts = anchorPts
                 self.firstKeyframeSeconds = Double(anchorPts) * Double(videoTimeBase.num) / Double(videoTimeBase.den)
@@ -1104,7 +1133,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // Fold degenerate sub-frame segments (keyframe clusters make buildKeyframeSegmentPlan emit
         // ~40 ms segments the producer cannot cut, wedging the near-EOF resume; the plan and producer
         // share these boundaries, so the merge fixes both at once).
-        plan = Self.collapseShortSegments(plan, minDurationSeconds: Self.minSegmentDurationSeconds)
+        plan = Self.collapseShortSegments(
+            plan,
+            minDurationSeconds: Self.minSegmentDurationSeconds,
+            segmentTargetDuration: vodSegmentTargetDuration
+        )
         self.segmentPlan = plan
 
         // #93 residual: anchor the FIRST producer at the session's start position instead of seg0.
