@@ -1052,6 +1052,7 @@ extension AetherEngine {
                   perFrameHDR: true,
                   skipInitialSeek: LiveReloadPolicy.skipInitialSeek(
                       isLive: isLive, isRejoin: liveRejoin),
+                  forwardBufferDuration: session.nativeForwardBufferDuration,
                   inPlaceSwap: inPlaceHandover,
                   isLive: isLive)
         forceNativeLegibleDeselectedUntilHostSelects()

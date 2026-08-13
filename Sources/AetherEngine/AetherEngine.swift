@@ -1508,6 +1508,7 @@ public final class AetherEngine: ObservableObject {
         host.load(url: fallbackURL,
                   startPosition: isLive ? nil : position,
                   skipInitialSeek: LiveReloadPolicy.skipInitialSeek(isLive: isLive, isRejoin: true),
+                  forwardBufferDuration: session.nativeForwardBufferDuration,
                   inPlaceSwap: true)
         host.play()
     }
@@ -1620,7 +1621,12 @@ public final class AetherEngine: ObservableObject {
                     + "\(StartupReadinessGate.masterAttempts), link may still be warming) at "
                     + "\(String(format: "%.2f", position))s",
                     category: .session)
-                host.load(url: airPlayHostSwapped(masterURL), startPosition: position, inPlaceSwap: true)
+                host.load(
+                    url: airPlayHostSwapped(masterURL),
+                    startPosition: position,
+                    forwardBufferDuration: session.nativeForwardBufferDuration,
+                    inPlaceSwap: true
+                )
                 attempt += 1
 
             case .fallBackToMedia:
@@ -1634,7 +1640,12 @@ public final class AetherEngine: ObservableObject {
                         + "HDR-preserving reduced master (subtitles preserved, DV dropped) at "
                         + "\(String(format: "%.2f", position))s",
                         category: .session)
-                    host.load(url: airPlayHostSwapped(reducedURL), startPosition: position, inPlaceSwap: true)
+                    host.load(
+                        url: airPlayHostSwapped(reducedURL),
+                        startPosition: position,
+                        forwardBufferDuration: session.nativeForwardBufferDuration,
+                        inPlaceSwap: true
+                    )
                     host.play()
                     let reducedOutcome = await host.awaitStartupReadiness(
                         timeoutSeconds: Self.startupGateReloadSeconds)
@@ -1659,7 +1670,12 @@ public final class AetherEngine: ObservableObject {
                     + "playlist at \(String(format: "%.2f", position))s (HDR10 base, DV upgrade "
                     + "dropped this session)",
                     category: .session)
-                host.load(url: airPlayHostSwapped(mediaURL), startPosition: position, inPlaceSwap: true)
+                host.load(
+                    url: airPlayHostSwapped(mediaURL),
+                    startPosition: position,
+                    forwardBufferDuration: session.nativeForwardBufferDuration,
+                    inPlaceSwap: true
+                )
                 host.play()
                 // Best-effort readiness confirm; the media playlist is the universal-compatible route.
                 // Clearing the gate (defer) lets a genuine residual media failure surface normally via
@@ -1708,6 +1724,9 @@ public final class AetherEngine: ObservableObject {
         host.load(url: url,
                   startPosition: isLive ? nil : anchor,
                   skipInitialSeek: LiveReloadPolicy.skipInitialSeek(isLive: isLive, isRejoin: true),
+                  forwardBufferDuration:
+                      nativeVideoSession?.nativeForwardBufferDuration
+                      ?? HLSVideoEngine.targetSegmentDuration,
                   inPlaceSwap: true)
         host.play()
         if let ordinal = nativeSubtitleReapplyOrdinal {
@@ -4094,7 +4113,12 @@ public final class AetherEngine: ObservableObject {
         session.markServingMediaAfterFallback()
         nativeSubtitleRenditionsServed = false
         airPlayServedMasterToReceiver = false
-        host.load(url: airPlayHostSwapped(mediaURL), startPosition: position, inPlaceSwap: true)
+        host.load(
+            url: airPlayHostSwapped(mediaURL),
+            startPosition: position,
+            forwardBufferDuration: session.nativeForwardBufferDuration,
+            inPlaceSwap: true
+        )
         host.play()
     }
 

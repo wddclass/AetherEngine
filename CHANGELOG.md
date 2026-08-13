@@ -10,7 +10,11 @@ the public-API contract.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **TrueHD 点播的 AVPlayer 前向缓冲与两秒分段目标保持一致。** 仅缩短分段会让首段更早送达，
+  但 AVPlayer 仍等待既有四秒缓冲，抵消真机起播收益。现在实际选中 TrueHD 的 VOD 同时使用两秒
+  分段与两秒前向缓冲；直播和其他音频继续使用既有四秒策略。
 
 ## [6.8.0] - 2026-08-07
 

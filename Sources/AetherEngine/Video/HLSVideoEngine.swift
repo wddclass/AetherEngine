@@ -349,6 +349,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// it out so it stays on the same 0-based axis as `duration`.
     public private(set) var sourceStartSeconds: Double = 0
 
+    /// 与当前 VOD 分段目标匹配的 AVPlayer 前向缓冲；直播维持既有 4 秒节奏。
+    private(set) var nativeForwardBufferDuration = HLSVideoEngine.targetSegmentDuration
+
     /// Result of the stream-copy / FLAC-bridge / video-only cascade. Possible values:
     /// `"Stream-copy (EAC3+JOC Atmos)"`, `"Stream-copy (<CODEC>)"`, `"<CODEC> → FLAC bridge"`.
     /// nil when no audio pipeline is live.
@@ -562,6 +565,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
         audioCodecID == AV_CODEC_ID_TRUEHD
             ? trueHDVODSegmentDuration
             : targetSegmentDuration
+    }
+
+    static func nativeForwardBufferDuration(
+        isLive: Bool,
+        audioCodecID: AVCodecID?
+    ) -> Double {
+        isLive
+            ? targetSegmentDuration
+            : vodSegmentTargetDuration(audioCodecID: audioCodecID)
     }
 
     /// Live cut target under `LiveJoinProfile.fastZap` (AE#195): cut at every keyframe past 0.5 s, so
@@ -870,6 +882,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
             ? dem.stream(at: selectedAudioStreamIndex)?.pointee.codecpar.pointee.codec_id
             : nil
         let vodSegmentTargetDuration = Self.vodSegmentTargetDuration(
+            audioCodecID: selectedAudioCodecID
+        )
+        nativeForwardBufferDuration = Self.nativeForwardBufferDuration(
+            isLive: isLiveSession,
             audioCodecID: selectedAudioCodecID
         )
         var plan: [Segment]

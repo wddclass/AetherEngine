@@ -201,6 +201,19 @@ struct SegmentPlanSparseIndexTests {
         #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: AV_CODEC_ID_EAC3) == 4.0)
         #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: AV_CODEC_ID_AAC) == 4.0)
         #expect(HLSVideoEngine.vodSegmentTargetDuration(audioCodecID: nil) == 4.0)
+
+        #expect(HLSVideoEngine.nativeForwardBufferDuration(
+            isLive: false,
+            audioCodecID: AV_CODEC_ID_TRUEHD
+        ) == 2.0)
+        #expect(HLSVideoEngine.nativeForwardBufferDuration(
+            isLive: false,
+            audioCodecID: AV_CODEC_ID_EAC3
+        ) == 4.0)
+        #expect(HLSVideoEngine.nativeForwardBufferDuration(
+            isLive: true,
+            audioCodecID: AV_CODEC_ID_TRUEHD
+        ) == 4.0)
     }
 
     @Test("The TrueHD uniform plan uses two-second segments without changing the source anchor")
